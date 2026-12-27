@@ -106,7 +106,7 @@ var LibraryWebSocket = {
 	 * Remove reference to WebSocket instance
 	 *
 	 * If socket is not closed function will close it but onClose event will not be emitted because
-	 * this function should be invoked by C# WebSocket destructor.
+	 * Korober releases the handle explicitly from C# Dispose().
 	 *
 	 * @param instanceId Instance ID
 	 */
@@ -116,12 +116,13 @@ var LibraryWebSocket = {
 
 		if (!instance) return 0;
 
-		// Close if not closed
-		if (instance.ws && instance.ws.readyState < 2)
-			instance.ws.close();
-
-		// Remove reference
 		delete webSocketState.instances[instanceId];
+		if (instance.ws) {
+			var ws = instance.ws;
+			instance.ws = null;
+			ws.onopen = ws.onmessage = ws.onerror = ws.onclose = null;
+			if (ws.readyState < 2) ws.close();
+		}
 
 		return 0;
 
@@ -221,7 +222,7 @@ var LibraryWebSocket = {
 			if (webSocketState.onClose)
 				Module.dynCall_vii(webSocketState.onClose, instanceId, ev.code);
 
-			delete instance.ws;
+			instance.ws = null;
 
 		};
 

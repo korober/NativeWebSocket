@@ -60,7 +60,7 @@ namespace NativeWebSocket
         }
 
         /// <summary>
-        /// Called when instance is destroyed (by destructor)
+        /// Modified by Korober. Called by WebSocket.Dispose().
         /// Method removes instance from map and free it in JSLIB implementation
         /// </summary>
         /// <param name="instanceId">Instance identifier.</param>

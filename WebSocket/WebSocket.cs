@@ -133,7 +133,7 @@ namespace NativeWebSocket
         }
     }
 
-    public class WebSocket : IWebSocket
+    public class WebSocket : IWebSocket, IDisposable
     {
         private static readonly SendOrPostCallback InvokeQueuedEventCallback = InvokeQueuedEvent;
         private static readonly SendOrPostCallback DispatchQueuedMessagesCallback = DispatchQueuedMessagesOnSyncContext;
@@ -163,6 +163,14 @@ namespace NativeWebSocket
         private int isMessageDispatchScheduled = 0;
 
         private SocketWriter writer;
+        private readonly object lifecycle = new object();
+        private bool connecting;
+        private bool disposed;
+
+        public WebSocket(SynchronizationContext context, string url, Dictionary<string, string> headers = null) : this(url, headers)
+        {
+            _syncContext = context;
+        }
 
         public WebSocket(string url, Dictionary<string, string> headers = null)
         {
@@ -317,21 +325,52 @@ namespace NativeWebSocket
             DispatchQueuedMessages();
         }
 
-        public void CancelConnection()
+        public void CancelConnection() => Abort();
+
+        public void Abort()
         {
-            m_TokenSource?.Cancel();
+            ClientWebSocket socket;
+            SocketWriter output;
+            CancellationTokenSource cancellation;
+            lock (lifecycle)
+            {
+                if (!connecting) return;
+                socket = m_Socket;
+                output = writer;
+                cancellation = m_TokenSource;
+            }
+            output.Stop(new OperationCanceledException("WebSocket aborted."));
+            try { socket.Abort(); }
+            catch (ObjectDisposedException) { }
+            try { cancellation.Cancel(); }
+            catch (ObjectDisposedException) { }
+        }
+
+        public void Dispose()
+        {
+            lock (lifecycle)
+            {
+                if (disposed) return;
+                disposed = true;
+            }
+            Abort();
         }
 
         public async Task Connect()
         {
-            try
+            lock (lifecycle)
             {
+                if (disposed) throw new ObjectDisposedException(nameof(WebSocket));
+                if (connecting) throw new WebSocketInvalidStateException("A connection is already active.");
+                m_Socket = new ClientWebSocket();
                 m_TokenSource = new CancellationTokenSource();
                 m_CancellationToken = m_TokenSource.Token;
-
-                m_Socket = new ClientWebSocket();
                 writer = new SocketWriter(m_Socket, m_CancellationToken);
+                connecting = true;
+            }
 
+            try
+            {
                 if (headers != null)
                 {
                     foreach (var header in headers)
@@ -361,12 +400,11 @@ namespace NativeWebSocket
             }
             finally
             {
-                if (m_Socket != null)
-                {
-                    writer.Stop(new OperationCanceledException("WebSocket closed."));
-                    m_TokenSource.Cancel();
-                    m_Socket.Dispose();
-                }
+                writer.Stop(new OperationCanceledException("WebSocket closed."));
+                m_TokenSource.Cancel();
+                m_Socket.Dispose();
+                m_TokenSource.Dispose();
+                lock (lifecycle) connecting = false;
             }
         }
 
@@ -466,8 +504,10 @@ namespace NativeWebSocket
                 return;
 
             var socket = m_Socket;
+            var token = m_CancellationToken;
             await writer.FinishAsync().ConfigureAwait(false);
-            await socket.CloseAsync((WebSocketCloseStatus)(int)code, reason ?? string.Empty, m_CancellationToken).ConfigureAwait(false);
+            if (socket.State == System.Net.WebSockets.WebSocketState.Open)
+                await socket.CloseAsync((WebSocketCloseStatus)(int)code, reason ?? string.Empty, token).ConfigureAwait(false);
         }
 
         /// <summary>
@@ -489,7 +529,7 @@ namespace NativeWebSocket
 
             try
             {
-                await m_Socket.CloseOutputAsync(status, string.Empty, CancellationToken.None).ConfigureAwait(false);
+                await m_Socket.CloseOutputAsync(status, string.Empty, m_CancellationToken).ConfigureAwait(false);
             }
             catch (Exception)
             {

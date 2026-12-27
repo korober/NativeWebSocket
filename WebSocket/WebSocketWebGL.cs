@@ -10,7 +10,8 @@ namespace NativeWebSocket
     /// <summary>
     /// WebSocket class bound to JSLIB.
     /// </summary>
-    public class WebSocket : IWebSocket
+    // Modified by Korober for deterministic release of browser resources.
+    public class WebSocket : IWebSocket, IDisposable
     {
         /* WebSocket JSLIB functions */
         [DllImport("__Internal")]
@@ -84,9 +85,13 @@ namespace NativeWebSocket
             this.instanceId = instanceId;
         }
 
-        ~WebSocket()
+        private bool disposed;
+
+        public void Dispose()
         {
-            WebSocketFactory.HandleInstanceDestroy(this.instanceId);
+            if (disposed) return;
+            disposed = true;
+            WebSocketFactory.HandleInstanceDestroy(instanceId);
         }
 
         public int GetInstanceId()
@@ -104,9 +109,11 @@ namespace NativeWebSocket
             return Task.CompletedTask;
         }
 
-        public void CancelConnection()
+        public void CancelConnection() => Abort();
+
+        public void Abort()
         {
-            if (State == WebSocketState.Open)
+            if (State == WebSocketState.Open || State == WebSocketState.Connecting)
             {
                 // browsers only accept 1000 or 3000-4999 in close(): 1006 would throw
                 cancelled = true;
@@ -148,6 +155,7 @@ namespace NativeWebSocket
         {
             get
             {
+                if (disposed) return WebSocketState.Closed;
                 int state = WebSocketGetState(this.instanceId);
 
                 if (state < 0)
