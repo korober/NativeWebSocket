@@ -1,11 +1,11 @@
 {
   "name": "com.endel.nativewebsocket",
-  "version": "2.0.8",
-  "description": "WebSocket client for Unity - with no external dependencies (WebGL, Native, Android, iOS, UWP). Events auto-dispatch to the main thread via SynchronizationContext.",
-  "license": "MIT",
+  "version": "2.0.8-korober.1",
+  "description": "WebSocket client for Unity - with no external dependencies (WebGL, Native, Android, iOS, UWP). Supports a custom dispatch context, ordered writes and typed messages.",
+  "license": "Apache-2.0",
   "repository": {
     "type": "git",
-    "url": "https://github.com/endel/NativeWebSocket.git"
+    "url": "https://github.com/korober/NativeWebSocket.git"
   },
   "author": {
     "name": "Endel Dreyer",
@@ -18,7 +18,7 @@
     "native websocket",
     "native websockets"
   ],
-  "displayName": "Native WebSockets",
+  "displayName": "Native WebSockets (Korober)",
   "unity": "2019.1",
   "dependencies": {},
   "samples": [
