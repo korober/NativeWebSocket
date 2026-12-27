@@ -171,7 +171,7 @@ var LibraryWebSocket = {
 				HEAPU8.set(dataBuffer, buffer);
 
 				try {
-					Module.dynCall_viii(webSocketState.onMessage, instanceId, buffer, dataBuffer.length);
+					Module.dynCall_viiii(webSocketState.onMessage, instanceId, buffer, dataBuffer.length, 1);
 				} finally {
 					_free(buffer);
 				}
@@ -183,7 +183,7 @@ var LibraryWebSocket = {
 				HEAPU8.set(dataBuffer, buffer);
 
 				try {
-					Module.dynCall_viii(webSocketState.onMessage, instanceId, buffer, dataBuffer.length);
+					Module.dynCall_viiii(webSocketState.onMessage, instanceId, buffer, dataBuffer.length, 0);
 				} finally {
 					_free(buffer);
 				}
@@ -219,10 +219,9 @@ var LibraryWebSocket = {
 			if (webSocketState.debug)
 				console.log("[JSLIB WebSocket] Closed.");
 
+			instance.ws = null;
 			if (webSocketState.onClose)
 				Module.dynCall_vii(webSocketState.onClose, instanceId, ev.code);
-
-			instance.ws = null;
 
 		};
 

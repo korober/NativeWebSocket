@@ -135,11 +135,11 @@ namespace NativeWebSocket
 
     public class WebSocket : IWebSocket, IDisposable
     {
-        private static readonly SendOrPostCallback InvokeQueuedEventCallback = InvokeQueuedEvent;
         private static readonly SendOrPostCallback DispatchQueuedMessagesCallback = DispatchQueuedMessagesOnSyncContext;
 
         public event WebSocketOpenEventHandler OnOpen;
         public event WebSocketMessageEventHandler OnMessage;
+        public event WebSocketTypedMessageEventHandler OnMessageWithKind;
         public event WebSocketErrorEventHandler OnError;
         public event WebSocketCloseEventHandler OnClose;
 
@@ -152,20 +152,31 @@ namespace NativeWebSocket
         private CancellationToken m_CancellationToken;
 
         private readonly SynchronizationContext _syncContext;
-        // Events are queued alongside messages -- a null entry in the message
-        // queue marks the position of the next event -- so both are delivered in
-        // arrival order. OnOpen must reach the consumer before the first message.
-        private readonly Queue<Action> m_EventQueue = new Queue<Action>();
+        // Use the same queue for lifecycle events and data, including with a custom context.
+        private readonly struct Incoming
+        {
+            public readonly Action Callback;
+            public readonly byte[] Data;
+            public readonly MessageKind Kind;
 
-        private List<byte[]> m_MessageQueue = new List<byte[]>();
-        private List<byte[]> m_MessageDispatchQueue = new List<byte[]>();
-        private readonly object MessageQueueLock = new object();
-        private int isMessageDispatchScheduled = 0;
+            public Incoming(Action callback, byte[] data, MessageKind kind)
+            {
+                Callback = callback;
+                Data = data;
+                Kind = kind;
+            }
+        }
+
+        private List<Incoming> incoming = new List<Incoming>();
+        private List<Incoming> dispatch = new List<Incoming>();
+        private readonly object incomingLock = new object();
+        private bool scheduled;
+        private bool dispatching;
 
         private SocketWriter writer;
         private readonly object lifecycle = new object();
         private bool connecting;
-        private bool disposed;
+        private volatile bool disposed;
 
         public WebSocket(SynchronizationContext context, string url, Dictionary<string, string> headers = null) : this(url, headers)
         {
@@ -208,121 +219,72 @@ namespace NativeWebSocket
                 throw new ArgumentException("Unsupported protocol: " + protocol);
         }
 
-        private void EnqueueEvent(Action action)
+        private void EnqueueEvent(Action callback) => Enqueue(new Incoming(callback, null, default));
+
+        private void EnqueueMessage(byte[] data, WebSocketMessageType type) =>
+            Enqueue(new Incoming(null, data, type == WebSocketMessageType.Text ? MessageKind.Text : MessageKind.Binary));
+
+        private void Enqueue(Incoming item)
         {
-            if (_syncContext != null)
+            lock (incomingLock)
             {
-                _syncContext.Post(InvokeQueuedEventCallback, action);
+                incoming.Add(item);
+                if (_syncContext == null || scheduled) return;
+                scheduled = true;
             }
-            else
+            _syncContext.Post(DispatchQueuedMessagesCallback, this);
+        }
+
+        private static void DispatchQueuedMessagesOnSyncContext(object socket) => ((WebSocket)socket).DrainIncoming();
+
+        /// <summary>Call once per update when no synchronization context is provided.</summary>
+        public void DispatchMessageQueue()
+        {
+            if (_syncContext == null) DrainIncoming();
+        }
+
+        private void DrainIncoming()
+        {
+            lock (incomingLock)
             {
-                lock (MessageQueueLock)
+                if (dispatching) return;
+                dispatching = true;
+                var tmp = dispatch;
+                dispatch = incoming;
+                incoming = tmp;
+            }
+            try
+            {
+                foreach (var item in dispatch)
                 {
-                    m_EventQueue.Enqueue(action);
-                    m_MessageQueue.Add(null);
-                }
-            }
-        }
-
-        private void EnqueueMessage(byte[] data)
-        {
-            lock (MessageQueueLock)
-            {
-                m_MessageQueue.Add(data);
-            }
-
-            if (_syncContext != null && Interlocked.CompareExchange(ref isMessageDispatchScheduled, 1, 0) == 0)
-            {
-                _syncContext.Post(DispatchQueuedMessagesCallback, this);
-            }
-        }
-
-        private static void InvokeQueuedEvent(object action)
-        {
-            ((Action)action)();
-        }
-
-        private static void DispatchQueuedMessagesOnSyncContext(object socket)
-        {
-            ((WebSocket)socket).DispatchQueuedMessagesOnSyncContext();
-        }
-
-        private void DispatchQueuedMessagesOnSyncContext()
-        {
-            while (true)
-            {
-                DispatchQueuedMessages();
-                Interlocked.Exchange(ref isMessageDispatchScheduled, 0);
-
-                lock (MessageQueueLock)
-                {
-                    if (m_MessageQueue.Count == 0 || Interlocked.CompareExchange(ref isMessageDispatchScheduled, 1, 0) != 0)
+                    if (disposed) break;
+                    try
                     {
-                        return;
+                        if (item.Callback != null) item.Callback();
+                        else
+                        {
+                            OnMessageWithKind?.Invoke(item.Data, item.Kind);
+                            OnMessage?.Invoke(item.Data);
+                        }
+                    }
+                    catch (Exception error)
+                    {
+                        try { OnError?.Invoke("WebSocket callback failed: " + error.GetType().Name); }
+                        catch (Exception handlerError) { System.Diagnostics.Trace.TraceError(handlerError.ToString()); }
                     }
                 }
             }
-        }
-
-        private void DispatchQueuedMessages()
-        {
-            if (m_MessageQueue.Count == 0)
+            finally
             {
-                return;
-            }
-
-            lock (MessageQueueLock)
-            {
-                if (m_MessageQueue.Count == 0)
+                dispatch.Clear();
+                bool again;
+                lock (incomingLock)
                 {
-                    return;
+                    dispatching = false;
+                    scheduled = again = !disposed && _syncContext != null && incoming.Count > 0;
                 }
-
-                var tmp = m_MessageDispatchQueue;
-                m_MessageDispatchQueue = m_MessageQueue;
-                m_MessageQueue = tmp;
+                if (again) _syncContext.Post(DispatchQueuedMessagesCallback, this);
             }
-
-            for (int i = 0; i < m_MessageDispatchQueue.Count; i++)
-            {
-                var bytes = m_MessageDispatchQueue[i];
-                if (bytes != null)
-                {
-                    OnMessage?.Invoke(bytes);
-                }
-                else
-                {
-                    DispatchQueuedEvent();
-                }
-            }
-
-            m_MessageDispatchQueue.Clear();
-        }
-
-        private void DispatchQueuedEvent()
-        {
-            Action action;
-            lock (MessageQueueLock)
-            {
-                if (m_EventQueue.Count == 0)
-                {
-                    return;
-                }
-
-                action = m_EventQueue.Dequeue();
-            }
-
-            action();
-        }
-
-        /// <summary>
-        /// Dispatches queued events when no SynchronizationContext is available.
-        /// Not needed when a SynchronizationContext is present (Unity, Godot, MonoGame with WebSocketGameComponent).
-        /// </summary>
-        public void DispatchMessageQueue()
-        {
-            // Messages and events, in arrival order
-            DispatchQueuedMessages();
         }
 
         public void CancelConnection() => Abort();
@@ -466,7 +428,7 @@ namespace NativeWebSocket
                         // Fast path: single-frame message, avoid MemoryStream
                         var data = new byte[result.Count];
                         Buffer.BlockCopy(buffer.Array, buffer.Offset, data, 0, result.Count);
-                        EnqueueMessage(data);
+                        EnqueueMessage(data, result.MessageType);
                     }
                     else
                     {
@@ -478,12 +440,18 @@ namespace NativeWebSocket
                             do
                             {
                                 result = await m_Socket.ReceiveAsync(buffer, m_CancellationToken).ConfigureAwait(false);
+                                if (result.MessageType == WebSocketMessageType.Close)
+                                {
+                                    closeCode = WebSocketHelpers.ParseCloseCodeEnum((int)(result.CloseStatus ?? WebSocketCloseStatus.Empty));
+                                    await EchoCloseFrame(closeCode).ConfigureAwait(false);
+                                    return;
+                                }
                                 ms.Write(buffer.Array, buffer.Offset, result.Count);
                             }
                             while (!result.EndOfMessage);
 
                             var data = ms.ToArray();
-                            EnqueueMessage(data);
+                            EnqueueMessage(data, result.MessageType);
                         }
                     }
                 }

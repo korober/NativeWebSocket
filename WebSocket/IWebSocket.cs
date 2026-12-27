@@ -2,6 +2,9 @@ using System.Threading.Tasks;
 
 namespace NativeWebSocket
 {
+    // Korober extension. The original byte-only event remains available.
+    public enum MessageKind { Text, Binary }
+    public delegate void WebSocketTypedMessageEventHandler(byte[] data, MessageKind kind);
     public delegate void WebSocketOpenEventHandler();
     public delegate void WebSocketMessageEventHandler(byte[] data);
     public delegate void WebSocketErrorEventHandler(string errorMsg);

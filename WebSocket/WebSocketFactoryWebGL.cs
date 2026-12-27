@@ -17,7 +17,7 @@ namespace NativeWebSocket
 
         /* Delegates */
         public delegate void OnOpenCallback(int instanceId);
-        public delegate void OnMessageCallback(int instanceId, System.IntPtr msgPtr, int msgSize);
+        public delegate void OnMessageCallback(int instanceId, System.IntPtr msgPtr, int msgSize, int binary);
         public delegate void OnErrorCallback(int instanceId, System.IntPtr errorPtr);
         public delegate void OnCloseCallback(int instanceId, int closeCode);
 
@@ -82,7 +82,7 @@ namespace NativeWebSocket
         }
 
         [MonoPInvokeCallback(typeof(OnMessageCallback))]
-        public static void DelegateOnMessageEvent(int instanceId, System.IntPtr msgPtr, int msgSize)
+        public static void DelegateOnMessageEvent(int instanceId, System.IntPtr msgPtr, int msgSize, int binary)
         {
             WebSocket instanceRef;
 
@@ -91,7 +91,7 @@ namespace NativeWebSocket
                 byte[] msg = new byte[msgSize];
                 Marshal.Copy(msgPtr, msg, 0, msgSize);
 
-                instanceRef.DelegateOnMessageEvent(msg);
+                instanceRef.DelegateOnMessageEvent(msg, binary == 0 ? MessageKind.Text : MessageKind.Binary);
             }
         }
 

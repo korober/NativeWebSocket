@@ -36,6 +36,7 @@ namespace NativeWebSocket
 
         public event WebSocketOpenEventHandler OnOpen;
         public event WebSocketMessageEventHandler OnMessage;
+        public event WebSocketTypedMessageEventHandler OnMessageWithKind;
         public event WebSocketErrorEventHandler OnError;
         public event WebSocketCloseEventHandler OnClose;
 
@@ -186,9 +187,14 @@ namespace NativeWebSocket
             this.OnOpen?.Invoke();
         }
 
-        public void DelegateOnMessageEvent(byte[] data)
+        public void DelegateOnMessageEvent(byte[] data, MessageKind kind)
         {
-            this.OnMessage?.Invoke(data);
+            try
+            {
+                OnMessageWithKind?.Invoke(data, kind);
+                OnMessage?.Invoke(data);
+            }
+            catch (Exception error) { OnError?.Invoke("WebSocket callback failed: " + error.GetType().Name); }
         }
 
         public void DelegateOnErrorEvent(string errorMsg)
