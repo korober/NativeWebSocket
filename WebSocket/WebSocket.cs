@@ -10,6 +10,129 @@ using System.Threading.Tasks;
 
 namespace NativeWebSocket
 {
+    // Modified by Korober. One writer owns both message types for the lifetime of a connection.
+    internal sealed class SocketWriter
+    {
+        private readonly System.Net.WebSockets.WebSocket socket;
+        private readonly CancellationToken token;
+        private readonly Queue<Write> pending = new Queue<Write>();
+        private bool writing;
+        private bool closing;
+        private Exception failure;
+        private TaskCompletionSource<bool> drained;
+
+        private readonly struct Write
+        {
+            public readonly ArraySegment<byte> Data;
+            public readonly WebSocketMessageType Type;
+            public readonly TaskCompletionSource<bool> Completion;
+
+            public Write(ArraySegment<byte> data, WebSocketMessageType type)
+            {
+                Data = data;
+                Type = type;
+                Completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            }
+        }
+
+        public SocketWriter(System.Net.WebSockets.WebSocket socket, CancellationToken token)
+        {
+            this.socket = socket;
+            this.token = token;
+        }
+
+        public Task Send(byte[] data, WebSocketMessageType type)
+        {
+            var segment = new ArraySegment<byte>(data);
+            lock (pending)
+            {
+                if (closing || socket.State != System.Net.WebSockets.WebSocketState.Open)
+                    throw new WebSocketInvalidStateException("WebSocket is not open for writing.");
+
+                if (writing)
+                {
+                    var next = new Write(segment, type);
+                    pending.Enqueue(next);
+                    return next.Completion.Task;
+                }
+                writing = true;
+            }
+
+            // The common case returns the underlying task without allocating a completion source.
+            Task first;
+            try { first = socket.SendAsync(segment, type, true, token); }
+            catch (Exception error)
+            {
+                Fail(error);
+                throw;
+            }
+            _ = DrainAsync(first);
+            return first;
+        }
+
+        private async Task DrainAsync(Task first)
+        {
+            Write current = default;
+            try
+            {
+                await first.ConfigureAwait(false);
+                while (true)
+                {
+                    lock (pending)
+                    {
+                        // Dequeue or relinquish ownership atomically, including after an async write.
+                        if (pending.Count == 0)
+                        {
+                            writing = false;
+                            drained?.TrySetResult(true);
+                            return;
+                        }
+                        current = pending.Dequeue();
+                    }
+
+                    await socket.SendAsync(current.Data, current.Type, true, token).ConfigureAwait(false);
+                    current.Completion.TrySetResult(true);
+                }
+            }
+            catch (Exception error)
+            {
+                current.Completion?.TrySetException(error);
+                Fail(error);
+            }
+        }
+
+        public Task FinishAsync()
+        {
+            lock (pending)
+            {
+                closing = true;
+                if (failure != null) return Task.FromException(failure);
+                if (!writing) return Task.CompletedTask;
+                if (drained == null) drained = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                return drained.Task;
+            }
+        }
+
+        public void Stop(Exception error)
+        {
+            lock (pending)
+            {
+                closing = true;
+                if (failure != null) return;
+                failure = error;
+                while (pending.Count > 0) pending.Dequeue().Completion.TrySetException(error);
+                drained?.TrySetException(error);
+            }
+        }
+
+        private void Fail(Exception error)
+        {
+            Stop(error);
+            try { socket.Abort(); }
+            catch (ObjectDisposedException) { }
+        }
+    }
+
     public class WebSocket : IWebSocket
     {
         private static readonly SendOrPostCallback InvokeQueuedEventCallback = InvokeQueuedEvent;
@@ -39,10 +162,7 @@ namespace NativeWebSocket
         private readonly object MessageQueueLock = new object();
         private int isMessageDispatchScheduled = 0;
 
-        private readonly object OutgoingMessageLock = new object();
-        private bool isSending = false;
-        private Queue<ArraySegment<byte>> sendBytesQueue = new Queue<ArraySegment<byte>>();
-        private Queue<ArraySegment<byte>> sendTextQueue = new Queue<ArraySegment<byte>>();
+        private SocketWriter writer;
 
         public WebSocket(string url, Dictionary<string, string> headers = null)
         {
@@ -210,6 +330,7 @@ namespace NativeWebSocket
                 m_CancellationToken = m_TokenSource.Token;
 
                 m_Socket = new ClientWebSocket();
+                writer = new SocketWriter(m_Socket, m_CancellationToken);
 
                 if (headers != null)
                 {
@@ -242,6 +363,7 @@ namespace NativeWebSocket
             {
                 if (m_Socket != null)
                 {
+                    writer.Stop(new OperationCanceledException("WebSocket closed."));
                     m_TokenSource.Cancel();
                     m_Socket.Dispose();
                 }
@@ -278,190 +400,11 @@ namespace NativeWebSocket
             }
         }
 
-        public Task Send(byte[] bytes)
-        {
-            if (bytes.Length == 0 || State != WebSocketState.Open)
-                return Task.CompletedTask;
+        public Task Send(byte[] bytes) => GetWriter().Send(bytes, WebSocketMessageType.Binary);
 
-            var segment = new ArraySegment<byte>(bytes);
+        public Task SendText(string message) => GetWriter().Send(Encoding.UTF8.GetBytes(message), WebSocketMessageType.Text);
 
-            lock (OutgoingMessageLock)
-            {
-                if (isSending)
-                {
-                    sendBytesQueue.Enqueue(segment);
-                    return Task.CompletedTask;
-                }
-                isSending = true;
-            }
-
-            return SendAndDrainAsync(sendBytesQueue, WebSocketMessageType.Binary, segment);
-        }
-
-        public Task SendText(string message)
-        {
-            if (State != WebSocketState.Open)
-                return Task.CompletedTask;
-
-            var encoded = Encoding.UTF8.GetBytes(message);
-            if (encoded.Length == 0)
-                return Task.CompletedTask;
-
-            var segment = new ArraySegment<byte>(encoded, 0, encoded.Length);
-
-            lock (OutgoingMessageLock)
-            {
-                if (isSending)
-                {
-                    sendTextQueue.Enqueue(segment);
-                    return Task.CompletedTask;
-                }
-                isSending = true;
-            }
-
-            return SendAndDrainAsync(sendTextQueue, WebSocketMessageType.Text, segment);
-        }
-
-#if NET6_0_OR_GREATER
-        private Task SendAndDrainAsync(Queue<ArraySegment<byte>> queue, WebSocketMessageType messageType, ArraySegment<byte> buffer)
-        {
-            var sendTask = SendSocketAsync(buffer, messageType);
-            if (sendTask.IsCompletedSuccessfully)
-            {
-                return DrainQueueSync(queue, messageType);
-            }
-
-            return AwaitAndDrainAsync(sendTask, queue, messageType);
-        }
-
-        private Task DrainQueueSync(Queue<ArraySegment<byte>> queue, WebSocketMessageType messageType)
-        {
-            while (true)
-            {
-                ArraySegment<byte> next;
-                lock (OutgoingMessageLock)
-                {
-                    if (queue.Count == 0)
-                    {
-                        isSending = false;
-                        return Task.CompletedTask;
-                    }
-
-                    next = queue.Dequeue();
-                }
-
-                var sendTask = SendSocketAsync(next, messageType);
-                if (!sendTask.IsCompletedSuccessfully)
-                {
-                    return AwaitAndDrainAsync(sendTask, queue, messageType);
-                }
-            }
-        }
-
-        private async Task AwaitAndDrainAsync(ValueTask pendingSend, Queue<ArraySegment<byte>> queue, WebSocketMessageType messageType)
-        {
-            try
-            {
-                await pendingSend.ConfigureAwait(false);
-
-                while (true)
-                {
-                    ArraySegment<byte> next;
-                    lock (OutgoingMessageLock)
-                    {
-                        if (queue.Count == 0)
-                            break;
-
-                        next = queue.Dequeue();
-                    }
-
-                    await SendSocketAsync(next, messageType).ConfigureAwait(false);
-                }
-            }
-            finally
-            {
-                lock (OutgoingMessageLock)
-                {
-                    isSending = false;
-                }
-            }
-        }
-
-        private ValueTask SendSocketAsync(ArraySegment<byte> buffer, WebSocketMessageType messageType)
-        {
-            return m_Socket.SendAsync(
-                new ReadOnlyMemory<byte>(buffer.Array, buffer.Offset, buffer.Count),
-                messageType,
-                true,
-                m_CancellationToken);
-        }
-#else
-        private Task SendAndDrainAsync(Queue<ArraySegment<byte>> queue, WebSocketMessageType messageType, ArraySegment<byte> buffer)
-        {
-            // Try synchronous fast path: avoid async state machine when SendAsync completes inline
-            var sendTask = m_Socket.SendAsync(buffer, messageType, true, m_CancellationToken);
-            if (sendTask.Status == TaskStatus.RanToCompletion)
-            {
-                return DrainQueueSync(queue, messageType);
-            }
-
-            return AwaitAndDrainAsync(sendTask, queue, messageType);
-        }
-
-        private Task DrainQueueSync(Queue<ArraySegment<byte>> queue, WebSocketMessageType messageType)
-        {
-            while (true)
-            {
-                ArraySegment<byte> next;
-                lock (OutgoingMessageLock)
-                {
-                    if (queue.Count == 0)
-                    {
-                        isSending = false;
-                        return Task.CompletedTask;
-                    }
-
-                    next = queue.Dequeue();
-                }
-
-                var sendTask = m_Socket.SendAsync(next, messageType, true, m_CancellationToken);
-                if (sendTask.Status != TaskStatus.RanToCompletion)
-                {
-                    // This send went async — fall through to async drain
-                    return AwaitAndDrainAsync(sendTask, queue, messageType);
-                }
-            }
-        }
-
-        private async Task AwaitAndDrainAsync(Task pendingSend, Queue<ArraySegment<byte>> queue, WebSocketMessageType messageType)
-        {
-            try
-            {
-                await pendingSend.ConfigureAwait(false);
-
-                while (true)
-                {
-                    ArraySegment<byte> next;
-                    lock (OutgoingMessageLock)
-                    {
-                        if (queue.Count == 0)
-                            break;
-
-                        next = queue.Dequeue();
-                    }
-
-                    await m_Socket.SendAsync(next, messageType, true, m_CancellationToken).ConfigureAwait(false);
-                }
-            }
-            finally
-            {
-                lock (OutgoingMessageLock)
-                {
-                    isSending = false;
-                }
-            }
-        }
-#endif
+        private SocketWriter GetWriter() => writer ?? throw new WebSocketInvalidStateException("WebSocket has not connected.");
 
         public async Task Receive()
         {
@@ -522,7 +465,9 @@ namespace NativeWebSocket
             if (State != WebSocketState.Open)
                 return;
 
-            await m_Socket.CloseAsync((WebSocketCloseStatus)(int)code, reason ?? string.Empty, CancellationToken.None).ConfigureAwait(false);
+            var socket = m_Socket;
+            await writer.FinishAsync().ConfigureAwait(false);
+            await socket.CloseAsync((WebSocketCloseStatus)(int)code, reason ?? string.Empty, m_CancellationToken).ConfigureAwait(false);
         }
 
         /// <summary>
