@@ -102,6 +102,8 @@ namespace NativeWebSocket
 
         public Task Connect()
         {
+            if (disposed) throw new ObjectDisposedException(nameof(WebSocket));
+            cancelled = false;
             int ret = WebSocketConnect(this.instanceId);
 
             if (ret < 0)
